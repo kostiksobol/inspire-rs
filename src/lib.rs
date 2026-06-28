@@ -36,3 +36,4 @@ pub use pir::{
 };
 
 pub use params::{InspireParams, InspireVariant, SecurityLevel};
+pub use pir::{client_setup, encode_database_for_pir};

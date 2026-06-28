@@ -66,4 +66,6 @@ pub use respond::{
 };
 #[cfg(feature = "server")]
 pub use respond::{respond_mmap, respond_mmap_inspiring, respond_mmap_one_packing};
-pub use setup::{setup, EncodedDatabase, InspireCrs, ServerCrs, ShardData};
+pub use setup::{
+    client_setup, encode_database_for_pir, setup, EncodedDatabase, InspireCrs, ServerCrs, ShardData,
+};

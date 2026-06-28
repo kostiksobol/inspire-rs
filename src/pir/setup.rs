@@ -119,6 +119,131 @@ pub struct ShardData {
     pub polynomials: Vec<Poly>,
 }
 
+/// PIR.ClientSetup(1^λ) → (crs, sk)
+///
+/// Generates one client secret key and the public CRS/evaluation material
+/// derived from that secret key. This does not read or encode the database.
+///
+/// The returned `ServerCrs` is public client evaluation material that can be
+/// sent to an untrusted server. The returned `RlweSecretKey` must remain
+/// client-side.
+pub fn client_setup(
+    params: &InspireParams,
+    entry_size: usize,
+    sampler: &mut GaussianSampler,
+) -> Result<(ServerCrs, RlweSecretKey)> {
+    params.validate().map_err(|e| pir_err!("{}", e))?;
+
+    let d = params.ring_dim;
+    let q = params.q;
+    let ctx = params.ntt_context();
+
+    let rlwe_sk = RlweSecretKey::generate(params, sampler);
+
+    let gadget = GadgetVector::new(params.gadget_base, params.gadget_len, q);
+
+    let (g1, g2) = galois_generators(d);
+
+    let k_g = generate_automorphism_ks_matrix(&rlwe_sk, g1, &gadget, sampler, &ctx);
+    let k_h = generate_automorphism_ks_matrix(&rlwe_sk, g2, &gadget, sampler, &ctx);
+
+    let log_d = (d as f64).log2() as usize;
+    let mut galois_keys = Vec::with_capacity(log_d);
+    for i in 0..log_d {
+        let t = (d >> i) + 1;
+        let ks_matrix = generate_automorphism_ks_matrix(&rlwe_sk, t, &gadget, sampler, &ctx);
+        galois_keys.push(ks_matrix);
+    }
+
+    let crs_a_vectors: Vec<Vec<u64>> = (0..d)
+        .map(|_| {
+            let poly = Poly::random_moduli(d, params.moduli());
+            poly.coeffs().to_vec()
+        })
+        .collect();
+
+    let lwe_sk = LweSecretKey::from_rlwe(&rlwe_sk);
+    let packing_k_g = generate_packing_ks_matrix(&lwe_sk, &rlwe_sk, &gadget, sampler, &ctx);
+    let packing_k_h = generate_packing_ks_matrix(&lwe_sk, &rlwe_sk, &gadget, sampler, &ctx);
+
+    // InspiRING canonical packing setup.
+    // This depends on the entry size/layout, not on the database contents.
+    let bytes_per_column = 2usize;
+    let num_columns = entry_size.div_ceil(bytes_per_column).max(1);
+
+    let inspiring_pack_params = PackParams::new(params, num_columns);
+
+    let mut inspiring_w_seed = [0u8; 32];
+    let mut inspiring_v_seed = [0u8; 32];
+
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(&mut inspiring_w_seed);
+    rand::thread_rng().fill_bytes(&mut inspiring_v_seed);
+
+    let inspiring_packing_key = PackingKeyBody::generate(&inspiring_pack_params, inspiring_w_seed);
+
+    let a_polys: Vec<Poly> = crs_a_vectors
+        .iter()
+        .take(num_columns)
+        .map(|a| Poly::from_crt_coeffs(a.clone(), params.moduli()))
+        .collect();
+
+    let inspiring_precomp = packing_offline(
+        &inspiring_pack_params,
+        &inspiring_packing_key,
+        &a_polys,
+        &ctx,
+    );
+
+    let crs = ServerCrs {
+        params: params.clone(),
+        k_g,
+        k_h,
+        galois_keys,
+        rgsw_gadget: gadget,
+        crs_a_vectors,
+        packing_k_g: Some(packing_k_g),
+        packing_k_h: Some(packing_k_h),
+        inspiring_pack_params: Some(inspiring_pack_params),
+        inspiring_precomp: Some(inspiring_precomp),
+        inspiring_packing_key: Some(inspiring_packing_key),
+        inspiring_w_seed,
+        inspiring_v_seed,
+        inspiring_num_columns: num_columns,
+    };
+
+    Ok((crs, rlwe_sk))
+}
+
+/// PIR.EncodeDatabase(D) → D'
+///
+/// Encodes the server database independently from any client secret key or
+/// client CRS/evaluation keys. The returned database can be reused for many
+/// clients as long as their public params and entry size are compatible.
+pub fn encode_database_for_pir(
+    params: &InspireParams,
+    database: &[u8],
+    entry_size: usize,
+) -> Result<EncodedDatabase> {
+    params.validate().map_err(|e| pir_err!("{}", e))?;
+
+    let d = params.ring_dim;
+    let total_entries = database.len() / entry_size;
+
+    let shard_config = ShardConfig {
+        shard_size_bytes: (d as u64) * (entry_size as u64),
+        entry_size_bytes: entry_size,
+        total_entries: total_entries as u64,
+    };
+
+    let shard_data = encode_database(database, entry_size, params, &shard_config);
+
+    Ok(EncodedDatabase {
+        shards: shard_data,
+        config: shard_config,
+    })
+}
+
 /// PIR.Setup(1^λ, D) → (crs, D', sk)
 ///
 /// Generates the Common Reference String and encodes the database.
